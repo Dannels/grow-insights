@@ -3,7 +3,7 @@
    - Versioned, heavy files (engine, vendor libraries, data files with ?v=<hash>, fonts): cache first.
    - The app shell (HTML, JS, CSS, data manifest): network first with a short timeout, falling back to the cache,
      so updates arrive when online and a stalled network never blocks the demo. */
-const CACHE = "grow-insights-v4";
+const CACHE = "grow-insights-v5";
 
 // pre-cache everything on install, so one visit is enough to make the demo work offline
 const SHELL = ["./", "index.html", "assets/app.css", "assets/theme.js", "assets/app.js", "assets/views.js", "assets/profiles.js", "assets/lab.js",
@@ -56,7 +56,8 @@ async function cacheFirst(req) {
 
 async function networkFirst(req, timeoutMs = 4000) {
   const cache = await caches.open(CACHE);
-  const net = fetch(req).then(async res => { if (res.ok) await cache.put(req, res.clone()); return res; });
+  // revalidate with the server (a cheap 304 when unchanged) so a new deploy is picked up on the next load
+  const net = fetch(req, { cache: "no-cache" }).then(async res => { if (res.ok) await cache.put(req, res.clone()); return res; });
   const timer = new Promise(r => setTimeout(r, timeoutMs, null));
   try {
     const first = await Promise.race([net, timer]);
