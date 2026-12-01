@@ -402,4 +402,10 @@ try {
 }
 
 // offline cache (see sw.js): after one visit the whole demo, engine and data included, works without a connection
-if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("./sw.js").catch(() => {});
+if ("serviceWorker" in navigator && location.protocol === "https:") {
+  navigator.serviceWorker.register("./sw.js").catch(() => {});
+  navigator.serviceWorker.addEventListener("message", e => {
+    if (e.data?.type === "warmed") { GI.offline = e.data; const el = $("#asof"); if (el && e.data.ok === e.data.total && !el.querySelector(".off")) el.insertAdjacentHTML("beforeend", ` · <span class="off" title="The engine and data are stored on this device">ready offline</span>`); }
+  });
+  if (GI.asOf) navigator.serviceWorker.ready.then(r => r.active?.postMessage({ type: "warm" })).catch(() => {});
+}

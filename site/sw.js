@@ -3,23 +3,32 @@
    - Versioned, heavy files (engine, vendor libraries, data files with ?v=<hash>, fonts): cache first.
    - The app shell (HTML, JS, CSS, data manifest): network first with a short timeout, falling back to the cache,
      so updates arrive when online and a stalled network never blocks the demo. */
-const CACHE = "grow-insights-v3";
+const CACHE = "grow-insights-v4";
 
 // pre-cache everything on install, so one visit is enough to make the demo work offline
 const SHELL = ["./", "index.html", "assets/app.css", "assets/theme.js", "assets/app.js", "assets/views.js", "assets/profiles.js", "assets/lab.js",
   "assets/brand/logo.png", "assets/brand/favicon.png", "assets/brand/orbit_6.gif",
   "assets/vendor/chartjs/chart.umd.min.js", "assets/vendor/arrow/Arrow.es2015.min.js", "assets/vendor/arrow/arrow-shim.mjs",
   "assets/vendor/duckdb/duckdb-browser.mjs", "assets/vendor/duckdb/duckdb-browser-eh.worker.js", "assets/vendor/duckdb/duckdb-eh.wasm"];
-self.addEventListener("install", e => e.waitUntil((async () => {
+// Store the shell, engine and current data. Each file on its own, so one failure never blocks the rest.
+async function warm() {
   const cache = await caches.open(CACHE);
-  await cache.addAll(SHELL);
+  let urls = SHELL.slice(), ok = 0;
   try {
     const m = await (await fetch("data/manifest.json", { cache: "no-cache" })).json();
     await cache.put("data/manifest.json", new Response(JSON.stringify(m), { headers: { "Content-Type": "application/json" } }));
-    await cache.addAll(Object.keys(m.tables).map(t => `data/${t}.parquet?v=${m.version}`));
-  } catch (err) { /* data is cached on first use instead */ }
-  await self.skipWaiting();
-})()));
+    urls = urls.concat(Object.keys(m.tables).map(t => `data/${t}.parquet?v=${m.version}`));
+  } catch (err) { /* offline: keep what we have */ }
+  for (const u of urls) {
+    try { if (!(await cache.match(u))) { const r = await fetch(u); if (r.ok) await cache.put(u, r); } ok++; } catch (err) { /* try again next visit */ }
+  }
+  return { ok, total: urls.length };
+}
+self.addEventListener("install", e => e.waitUntil(warm().catch(() => {}).then(() => self.skipWaiting())));
+// the page asks again once the dashboard has loaded (files are usually in the browser's HTTP cache by then)
+self.addEventListener("message", e => {
+  if (e.data?.type === "warm") e.waitUntil(warm().then(r => e.source?.postMessage({ type: "warmed", ...r })).catch(() => {}));
+});
 self.addEventListener("activate", e => e.waitUntil((async () => {
   for (const k of await caches.keys()) if (k !== CACHE) await caches.delete(k);
   await self.clients.claim();
