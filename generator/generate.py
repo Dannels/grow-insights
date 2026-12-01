@@ -400,6 +400,121 @@ prod_df = pd.DataFrame([dict(sku=p["sku"], product_name=p["name"], category=p["c
                              base_unit_cost=p["cost"], launch_date=max(p["launch"], dt.date(2023, 1, 1)),
                              is_hub=p["sku"] in HUB_LIKE, included_sensors=KIT_SENSORS.get(p["sku"], 0), fee_tier=p["size"]) for p in P.values()])
 
+# ── enrichment ──────────────────────────────────────────────────────────────────
+# Everything below draws from its own seed, so adding it leaves the orders, customers and stories above unchanged.
+rng2 = np.random.default_rng(SEED + 1)
+PROTOCOL = {"Hubs & Controllers": "Wi-Fi + Thread border router", "Kits": "Wi-Fi + Thread", "Sensors": "Thread",
+            "Plugs & Power": "Wi-Fi", "Lighting": "Thread", "Climate": "Wi-Fi", "Water": "Thread", "Security": "Wi-Fi",
+            "Accessories": None}
+prod_df["protocol"] = prod_df["category"].map(PROTOCOL)
+prod_df["warranty_months"] = prod_df["category"].map(lambda c: 24 if c in ("Hubs & Controllers", "Kits", "Security", "Climate") else 12)
+
+# 6. Outdoor Camera connectivity problem: units sold from Mar 2 2026 come back far more often
+OUTDOOR_ISSUE = D("2026-03-02")
+lo = l_df[["order_id", "sku", "units"]].merge(o_df[["order_id", "order_date", "channel"]], on="order_id", how="left")
+cam = ((lo["sku"] == "GC-CAM-OUT") & (lo["order_date"] >= OUTDOOR_ISSUE)).to_numpy()
+spike = rng2.binomial(l_df.loc[cam, "units"].to_numpy(), .21)
+l_df.loc[cam, "returned_units"] = np.maximum(l_df.loc[cam, "returned_units"].to_numpy(), spike)
+l_df["refund"] = (l_df["net_sales"] / l_df["units"] * l_df["returned_units"]).round(2)
+
+# return reasons (one per line that has returns)
+REASONS = ["Changed mind", "Defective", "Compatibility", "Damaged in transit", "Connectivity / Wi-Fi drops", "Wrong item"]
+REASON_W = {"Security": [22, 22, 10, 10, 30, 6], "Hubs & Controllers": [24, 18, 30, 8, 14, 6], "Kits": [30, 16, 26, 10, 12, 6],
+            "Sensors": [34, 28, 16, 10, 6, 6], "Lighting": [30, 26, 22, 14, 2, 6], "Plugs & Power": [32, 26, 18, 8, 10, 6]}
+cat_of = prod_df.set_index("sku")["category"]
+reasons = []
+for sku, r, is_cam in zip(l_df["sku"], l_df["returned_units"], cam):
+    if r <= 0:
+        reasons.append(None)
+        continue
+    w = np.array([12, 14, 4, 4, 62, 4] if is_cam else REASON_W.get(cat_of[sku], [36, 24, 14, 14, 4, 8]), dtype=float)
+    reasons.append(REASONS[rng2.choice(len(REASONS), p=w / w.sum())])
+l_df["return_reason"] = reasons
+
+# ship dates; orders not shipped by the data cut-off are open
+LAG = {"Web Store": (1, 3), "Amazon": (0, 2), "Retail Partners": (3, 12), "Pro Installers": (2, 7), "Distributors": (7, 21)}
+o_df["ship_date"] = [d + dt.timedelta(days=int(rng2.integers(LAG[c][0], LAG[c][1] + 1))) for d, c in zip(o_df["order_date"], o_df["channel"])]
+o_df.loc[o_df["ship_date"] > END, "ship_date"] = None
+
+# B2B account details
+CITIES = {"US": ["Austin", "Denver", "Portland", "Sacramento", "Raleigh", "Phoenix", "Columbus", "Minneapolis", "Nashville", "Salt Lake City",
+                 "San Diego", "Seattle", "Atlanta", "Boise", "Madison"],
+          "CA": ["Toronto", "Vancouver", "Calgary"], "EU": ["Rotterdam"], "AU": ["Melbourne"], "UK": ["Manchester"]}
+b2b = c_df["customer_type"] != "Consumer"
+rev = l_df.merge(o_df[["order_id", "customer_id"]], on="order_id").groupby("customer_id")["net_sales"].sum()
+c_df.loc[b2b, "city"] = [CITIES[r][int(rng2.integers(len(CITIES[r])))] for r in c_df.loc[b2b, "region"]]
+c_df.loc[b2b, "store_count"] = [int(rng2.integers(*{"A": (40, 121), "B": (10, 41), "C": (2, 11)}[t])) if ty == "Retail Account" else (1 if ty == "Pro Installers" else None)
+                                for t, ty in zip(c_df.loc[b2b, "account_tier"], c_df.loc[b2b, "customer_type"])]
+c_df.loc[b2b, "payment_terms"] = [("Net 60" if t == "A" else "Net 45" if t == "B" else "Net 30") if ty == "Retail Account" else
+                                  ("Card on file" if rng2.random() < .6 else "Net 15") if ty == "Pro Installers" else "Net 60"
+                                  for t, ty in zip(c_df.loc[b2b, "account_tier"], c_df.loc[b2b, "customer_type"])]
+c_df.loc[b2b, "credit_limit"] = [max(5000, round(rev.get(cid, 0) / 34 * 2.5 / 5000) * 5000) for cid in c_df.loc[b2b, "customer_id"]]
+
+# account credits: co-op marketing, damage allowances, volume rebates, return credits
+credits = []
+bo = o_df[o_df["channel"].isin(["Retail Partners", "Pro Installers", "Distributors"])].merge(
+    l_df.groupby("order_id")["net_sales"].sum().rename("net").reset_index(), on="order_id")
+bo["q"] = pd.to_datetime(bo["order_date"]).dt.to_period("Q")
+info = c_df.set_index("customer_id")
+for (cid, q), g in bo.groupby(["customer_id", "q"]):
+    net, a = g["net"].sum(), info.loc[cid]
+    cdate = (q.end_time + pd.Timedelta(days=int(rng2.integers(10, 25)))).date()
+    if cdate > END:
+        continue
+    if a["customer_type"] == "Retail Account":
+        if a["account_tier"] in ("A", "B"):
+            credits.append((cid, cdate, "Co-op marketing", round(net * rng2.uniform(.025, .035), 2)))
+        dmg = .006
+        if a["customer_name"] == "Brightline Electronics" and q.start_time.date() >= D("2025-04-01"):
+            dmg = .006 + .009 * ((q.start_time.date() - D("2025-04-01")).days / 91 + 1)      # friction before the churn
+        if rng2.random() < .7 or dmg > .006:
+            credits.append((cid, cdate, "Damage allowance", round(net * dmg * rng2.uniform(.6, 1.4), 2)))
+    elif a["customer_type"] == "Pro Installers" and rng2.random() < .25:
+        credits.append((cid, cdate, "Return credit", round(net * rng2.uniform(.01, .04), 2)))
+for cid, g in bo[bo["channel"] == "Distributors"].groupby("customer_id"):
+    for yr, gy in g.groupby(pd.to_datetime(g["order_date"]).dt.year):
+        cdate = dt.date(yr + 1, 1, 20)
+        if cdate <= END:
+            credits.append((cid, cdate, "Volume rebate", round(gy["net"].sum() * .025, 2)))
+cred_df = pd.DataFrame(credits, columns=["customer_id", "credit_date", "credit_type", "amount"]).sort_values(["credit_date", "customer_id"])
+cred_df.insert(0, "credit_id", [f"CR{i:05d}" for i in range(1, len(cred_df) + 1)])
+
+# connected-device registry: every connected unit a DTC customer kept, with activation and last check-in
+KIT_PARTS = {"GC-KIT-ST": {"GC-HUB8": 1, "GC-SNS-TH": 1, "GC-SNS-MO": 1, "GC-SNS-DW": 1, "GC-PLG1": 2},
+             "GC-KIT-GD": {"GC-HUB8": 1, "GC-SNS-SM": 2, "GC-VLV": 1}}
+dl = l_df.merge(o_df[["order_id", "order_date", "channel", "customer_id"]], on="order_id")
+dl = dl[(dl["channel"] == "Web Store") & (dl["sku"].map(cat_of) != "Accessories")]
+dl["kept"] = dl["units"] - dl["returned_units"]
+rows_dev = []
+for sku, part in [(s, None) for s in P if s not in KIT_PARTS] + [(k, KIT_PARTS[k]) for k in KIT_PARTS]:
+    g = dl[dl["sku"] == sku]
+    if g.empty:
+        continue
+    for comp, mult in (part or {sku: 1}).items():
+        n = (g["kept"] * mult).to_numpy()
+        rows_dev.append(pd.DataFrame({"customer_id": np.repeat(g["customer_id"].to_numpy(), n), "order_id": np.repeat(g["order_id"].to_numpy(), n),
+                                      "sku": comp, "purchased": np.repeat(g["order_date"].to_numpy(), n), "via_kit": sku if part else None}))
+dev = pd.concat(rows_dev, ignore_index=True).sort_values(["purchased", "order_id"]).reset_index(drop=True)
+n = len(dev)
+cat = dev["sku"].map(cat_of).to_numpy()
+p_act = np.where(cat == "Hubs & Controllers", .97, np.where(cat == "Lighting", .86, .92))
+activated = rng2.random(n) < p_act
+lag = rng2.geometric(.28, n)
+life_mean = np.where(dev["sku"].to_numpy() == "GC-HUBM", 950, np.where(cat == "Security", 1100, 1500))
+life = rng2.exponential(life_mean)
+purchased = pd.to_datetime(dev["purchased"])
+issue = (dev["sku"].to_numpy() == "GC-CAM-OUT") & (purchased >= pd.Timestamp(OUTDOOR_ISSUE)).to_numpy()
+life = np.where(issue & (rng2.random(n) < .38), rng2.uniform(3, 60, n), life)
+act_date = purchased + pd.to_timedelta(lag, unit="D")
+gone = act_date + pd.to_timedelta(life.astype(int), unit="D")
+endts = pd.Timestamp(END)
+activated &= (act_date <= endts).to_numpy()
+last_seen = gone.where(gone < endts, endts - pd.to_timedelta(rng2.integers(0, 3, n), unit="D"))
+dev_df = pd.DataFrame({"device_id": [f"D{i:07d}" for i in range(1, n + 1)], "customer_id": dev["customer_id"], "sku": dev["sku"],
+                       "order_id": dev["order_id"], "via_kit": dev["via_kit"], "purchased_date": dev["purchased"],
+                       "activated_date": np.where(activated, act_date.dt.date, None),
+                       "last_seen_date": np.where(activated, last_seen.dt.date, None)})
+
 # ── channel costs (fees, fulfilment, ad spend on marketplace) ───────────────────
 m = l_df.merge(o_df[["order_id", "order_date", "channel"]], on="order_id")
 m["month"] = pd.to_datetime(m["order_date"]).dt.to_period("M").dt.to_timestamp().dt.date
@@ -469,7 +584,8 @@ os.makedirs(OUT, exist_ok=True)
 con = duckdb.connect()
 frames = {"orders": o_df, "order_lines": l_df, "customers": c_df, "products": prod_df, "channels": CHANNELS,
           "promotions": pd.DataFrame(PROMO_ROWS), "subscriptions": s_df, "channel_costs": fee_df,
-          "marketing_spend": spend_df, "inventory_weekly": inv_df}
+          "marketing_spend": spend_df, "inventory_weekly": inv_df,
+          "devices": dev_df, "account_credits": cred_df}
 for name, df in frames.items():
     con.register("df", df)
     con.execute(f"COPY (SELECT * FROM df) TO '{OUT}/{name}.parquet' (FORMAT PARQUET, COMPRESSION ZSTD)")

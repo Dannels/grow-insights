@@ -11,13 +11,19 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Open+Sans:wght@300;400;600;700&family=Inter:wght@300;400;600;700&family=Fraunces:wght@300;600&display=swap">
 <link rel="stylesheet" href="assets/app.css">
 <script src="assets/theme.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<script src="assets/vendor/chartjs/chart.umd.min.js"></script>
+<script src="assets/vendor/arrow/Arrow.es2015.min.js"></script>
+<script type="importmap">{"imports": {"apache-arrow": "./assets/vendor/arrow/arrow-shim.mjs"}}</script>
+<link rel="modulepreload" href="assets/vendor/duckdb/duckdb-browser.mjs">
 </head>
 <body>
 <header class="top">
   <div class="top-in">
     <a class="brand" href="#/overview" id="brand"><img id="brand-logo" alt=""><b id="brand-name">Grow Computer</b><span id="brand-product">Insights</span></a>
     <span class="demo-pill" title="Every number on this site is synthetic">Demo · synthetic data</span>
+    <div class="search"><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="q" type="search" placeholder="Search products, accounts, customer IDs  ( / )" aria-label="Search products, accounts and customers" autocomplete="off">
+      <div class="qr" id="qr" hidden></div></div>
     <div class="top-right">
       <span class="asof" id="asof"><i></i>Loading data…</span>
       <div class="theme-pick" id="themes" role="group" aria-label="Theme"></div>

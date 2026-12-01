@@ -18,6 +18,13 @@ LIMIT 10`],
 FROM dtc_customers
 WHERE starter_type = 'Hub, fewer than 3 sensors'
   AND customer_id NOT IN (SELECT customer_id FROM sales WHERE category = 'Sensors' AND customer_id IS NOT NULL)`],
+  ["Devices still online by product", `SELECT p.product_name, COUNT(*) AS registered,
+       ROUND(AVG(CASE WHEN d.activated_date IS NOT NULL THEN 1 ELSE 0 END) * 100, 1) AS pct_activated,
+       ROUND(AVG(CASE WHEN d.last_seen_date >= (SELECT MAX(order_date) FROM orders) - 30 THEN 1 ELSE 0 END) * 100, 1) AS pct_online
+FROM devices d JOIN products p USING (sku)
+GROUP BY 1 ORDER BY registered DESC`],
+  ["Customer segments", `SELECT segment, COUNT(*) AS customers, ROUND(AVG(monetary), 2) AS avg_lifetime, ROUND(AVG(devices_online), 1) AS avg_devices_online
+FROM customer_segments GROUP BY 1 ORDER BY customers DESC`],
   ["Promo vs non-promo first orders", `SELECT COALESCE(first_promo, '(none)') AS first_promo, COUNT(*) AS customers,
        ROUND(AVG(first_revenue), 2) AS first_order, ROUND(AVG(lifetime_revenue), 2) AS lifetime_value
 FROM dtc_customers
@@ -41,7 +48,7 @@ GI.views.lab = {
   async html() {
     const cols = await sql(`SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = 'main' ORDER BY table_name, ordinal_position`);
     const counts = Object.fromEntries((await Promise.all([...new Set(cols.map(c => c.table_name))].map(async t => [t, (await sql(`SELECT COUNT(*) AS n FROM ${t}`))[0].n]))));
-    const sem = ["sales", "order_summary", "first_orders", "dtc_customers"];
+    const sem = ["sales", "order_summary", "first_orders", "dtc_customers", "customer_segments"];
     const tables = [...new Set(cols.map(c => c.table_name))].sort((a, b) => (sem.includes(b) - sem.includes(a)) || a.localeCompare(b));
     const short = t => t.replace("TIMESTAMP WITH TIME ZONE", "timestamptz").replace("CHARACTER VARYING", "varchar").toLowerCase();
     this.draft = this.draft || EXAMPLES[0][1];
@@ -114,6 +121,15 @@ const CHECKS = [
     `SELECT COUNT(*) AS bad FROM subscriptions s WHERE NOT EXISTS (SELECT 1 FROM order_summary o WHERE o.customer_id = s.customer_id AND o.has_hub AND o.order_date <= s.start_date)`],
   ["Channel costs cover every channel-month with sales", "No month of sales is missing its fees and fulfilment costs.",
     `SELECT COUNT(*) AS bad FROM (SELECT DISTINCT month, channel FROM sales) s WHERE NOT EXISTS (SELECT 1 FROM channel_costs c WHERE c.month = s.month AND c.channel = s.channel)`],
+  ["Devices come from real purchases", "Every device in the app registry traces to a Web Store order line for its product (or a kit containing it), by its owner.",
+    `SELECT COUNT(*) AS bad FROM devices d WHERE NOT EXISTS (SELECT 1 FROM orders o JOIN order_lines l USING (order_id) WHERE o.order_id = d.order_id AND o.customer_id = d.customer_id AND l.sku = COALESCE(d.via_kit, d.sku))`],
+  ["Device registry ties to units kept", "Devices per order line equal units sold less units returned (kits expand to their parts).",
+    `SELECT COUNT(*) AS bad FROM (SELECT l.order_id, l.sku, l.units - l.returned_units AS kept, (SELECT COUNT(*) FROM devices d WHERE d.order_id = l.order_id AND d.sku = l.sku AND d.via_kit IS NULL) AS n
+       FROM order_lines l JOIN orders o USING (order_id) JOIN products p USING (sku) WHERE o.channel = 'Web Store' AND p.category NOT IN ('Accessories', 'Kits')) WHERE kept <> n`],
+  ["Credits belong to wholesale accounts", "Every credit memo is issued to a B2B account that has bought from us, never after the data cut-off.",
+    `SELECT COUNT(*) AS bad FROM account_credits a LEFT JOIN customers c USING (customer_id) WHERE c.customer_type IS NULL OR c.customer_type = 'Consumer' OR a.credit_date > (SELECT MAX(order_date) FROM orders)`],
+  ["Every customer is in exactly one segment", "The segmentation covers every DTC customer once.",
+    `SELECT ABS((SELECT COUNT(*) FROM customer_segments) - (SELECT COUNT(*) FROM dtc_customers)) + (SELECT COUNT(*) - COUNT(DISTINCT customer_id) FROM customer_segments) AS bad`],
   ["No future-dated activity", "No order, subscription or cost is dated after the data cut-off.",
     `SELECT (SELECT COUNT(*) FROM orders WHERE order_date > (SELECT MAX(order_date) FROM orders)) + (SELECT COUNT(*) FROM subscriptions WHERE start_date > (SELECT MAX(order_date) FROM orders)) AS bad`],
 ];
@@ -132,7 +148,7 @@ const ARCH = () => {
   return `<svg viewBox="0 0 980 300" role="img" aria-label="Architecture: generator to Parquet to DuckDB-WASM to pages">
     <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="${c("accent")}"/></marker></defs>
     ${box(10, 30, 210, 120, "Simulator", ["Python, seeded", "3 years of orders, accounts,", "subscriptions, stock, fees", "+ planted business stories"])}
-    ${box(260, 30, 200, 120, "Parquet files", ["10 tables, ~2 MB, ZSTD", "served as static files", "from a CDN"])}
+    ${box(260, 30, 200, 120, "Parquet files", ["12 tables, ~3.5 MB, ZSTD", "served as static files", "from a CDN"])}
     ${box(500, 30, 220, 120, "DuckDB-WASM", ["a full SQL engine running", "in this browser tab", "builds the semantic layer", "on load"], true)}
     ${box(760, 10, 210, 72, "Dashboards", ["Chart.js · one theme file"])}
     ${box(760, 92, 210, 72, "Findings engine", ["SQL rules → plain English"])}
@@ -156,20 +172,23 @@ GI.views.about = {
       customers: "Consumers (DTC) and B2B accounts, with acquisition source, tier and rep", products: "29 SKUs: category, MSRP, unit cost, launch date, kit contents",
       channels: "Web Store, Amazon, Retail Partners, Pro Installers, Distributors", promotions: "Promo codes with dates and discount",
       subscriptions: "Grow Cloud subscriptions: plan, MRR, start and end", channel_costs: "Monthly fees, fulfilment, freight and marketplace ads by channel",
-      marketing_spend: "Monthly DTC marketing spend by source", inventory_weekly: "Weekly on-hand, inbound and stock-out days by SKU" };
+      marketing_spend: "Monthly DTC marketing spend by source", inventory_weekly: "Weekly on-hand, inbound and stock-out days by SKU",
+      devices: "App registry: every connected device a DTC customer kept, with activation and last check-in", account_credits: "Credit memos to wholesale accounts: co-op, damage, rebates, returns" };
     return `<div class="grid g-21">
       <div class="stack">
         ${card("Architecture", "", `<div class="diagram">${ARCH()}</div>`)}
         ${card("What this demonstrates", "", `<div class="prose">
           <p>This is a working rebuild of an analytics platform I designed and run for a consumer-products company — the warehouse model, the semantic layer, the reporting pages and the reconciliation tests — re-pointed at a fictional company so it can be shown in public. <b>Grow Computer's numbers here are invented.</b> A seeded simulator generates three years of orders, accounts, subscriptions, stock and channel costs, with realistic seasonality, cohort behaviour and wholesale reorder cycles.</p>
+          <h3>Product- and customer-centric</h3>
+          <p>Every product, wholesale account and DTC customer has its own profile: a product's channels, buyers, basket affinity, returns by reason, installed base and stock; an account's basket, peer comparison, cost to serve, credits and open orders; a customer's orders, devices and what to offer next. Search any of them from the header.</p>
           <h3>Findings, not just charts</h3>
           <p>The simulator plants a handful of business problems — a promotion that bought low-quality customers, a launch that cannibalised the flagship, an account drifting away, a stock-out, a fee change eating marketplace margin. Nothing on the Overview is hard-coded: each card is a SQL rule run against the data on load, with the numbers written into plain-English sentences.</p>
           <h3>One definition of every number</h3>
-          <p>Every page reads the same semantic tables (<code>sales</code>, <code>order_summary</code>, <code>first_orders</code>, <code>dtc_customers</code>). Revenue is net of discounts and refunds; COGS excludes restocked returns; contribution is gross margin less each channel's fees, fulfilment and freight. The checks on the right prove the layer ties back to source to the cent.</p>
+          <p>Every page reads the same semantic tables (<code>sales</code>, <code>order_summary</code>, <code>first_orders</code>, <code>dtc_customers</code>, <code>customer_segments</code>). Revenue is net of discounts and refunds; COGS excludes restocked returns; contribution is gross margin less each channel's fees, fulfilment and freight. The checks on the right prove the layer ties back to source to the cent.</p>
           <h3>White-label in one file</h3>
           <p>Every colour, font, logo and name comes from <code>theme.js</code>. Try the swatches in the header — the third one rebrands the whole site as a different company.</p>
           <h3>Stack</h3>
-          <p>Python (NumPy, pandas, DuckDB) for generation · Parquet · DuckDB-WASM · vanilla JavaScript (no framework, no build step) · Chart.js · static hosting. In production: Python loaders, Postgres with views, materialised views and scheduled refreshes, and API connectors to Shopify, Amazon, the ERP, 3PLs and QuickBooks.</p>
+          <p>Python (NumPy, pandas, DuckDB) for generation · Parquet · DuckDB-WASM, self-hosted · vanilla JavaScript (no framework, no build step) · Chart.js · a service worker so the demo works offline after one visit · static hosting. In production: Python loaders, Postgres with views, materialised views and scheduled refreshes, and API connectors to Shopify, Amazon, the ERP, 3PLs and QuickBooks.</p>
         </div>`)}
       </div>
       <div class="stack">

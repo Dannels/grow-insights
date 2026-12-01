@@ -154,10 +154,26 @@ GI.channelShift = () => once("shift", async () => {
   return out.sort((x, y) => (x.after - x.before) - (y.after - y.before));
 });
 
+GI.qualityShift = () => once("quality", async () => {
+  const A = D(GI.asOf);
+  return sql(`WITH r AS (SELECT sku, product_name,
+        SUM(returned_units) FILTER (WHERE order_date > ${A} - 182) / SUM(units) FILTER (WHERE order_date > ${A} - 182) AS rr_recent,
+        SUM(returned_units) FILTER (WHERE order_date BETWEEN ${A} - 547 AND ${A} - 183) / SUM(units) FILTER (WHERE order_date BETWEEN ${A} - 547 AND ${A} - 183) AS rr_before,
+        SUM(units) FILTER (WHERE order_date > ${A} - 182) AS units FROM sales GROUP BY 1, 2),
+      top AS (SELECT r.sku, ANY_VALUE(r.product_name) AS product_name, ANY_VALUE(r.rr_recent) AS rr_recent, ANY_VALUE(r.rr_before) AS rr_before FROM r
+              WHERE r.units >= 300 AND r.rr_before > 0 AND r.rr_recent / r.rr_before > 2 AND r.rr_recent > .08 GROUP BY 1 ORDER BY ANY_VALUE(r.rr_recent / r.rr_before) DESC LIMIT 1),
+      why AS (SELECT l.return_reason AS reason, SUM(l.returned_units) AS n FROM order_lines l JOIN orders o USING (order_id) JOIN top USING (sku)
+              WHERE o.order_date > ${A} - 182 AND l.return_reason IS NOT NULL GROUP BY 1),
+      dev AS (SELECT AVG(CASE WHEN last_seen_date < ${A} - 30 THEN 1 ELSE 0 END) FILTER (WHERE purchased_date BETWEEN ${A} - 182 AND ${A} - 45) AS drop_recent,
+                     AVG(CASE WHEN last_seen_date < LEAST(${A} - 30, purchased_date + 180) THEN 1 ELSE 0 END) FILTER (WHERE purchased_date BETWEEN ${A} - 547 AND ${A} - 365) AS drop_before
+              FROM devices JOIN top USING (sku) WHERE activated_date IS NOT NULL)
+    SELECT top.*, (SELECT reason FROM why ORDER BY n DESC LIMIT 1) AS reason, (SELECT MAX(n) / SUM(n) FROM why) AS reason_share, dev.drop_recent, dev.drop_before FROM top, dev`);
+});
+
 // ═════════════════════════ findings ═════════════════════════
 GI.findings = () => once("findings", async () => {
-  const [promos, accts, oos, inv, starter, hub, shift] = await Promise.all([GI.promoStats(), GI.accountHealth(), GI.stockouts(),
-    GI.inventoryPosition(), GI.starterStats(), GI.hubLaunch(), GI.channelShift()]);
+  const [promos, accts, oos, inv, starter, hub, shift, [qual]] = await Promise.all([GI.promoStats(), GI.accountHealth(), GI.stockouts(),
+    GI.inventoryPosition(), GI.starterStats(), GI.hubLaunch(), GI.channelShift(), GI.qualityShift()]);
   const F = [];
   const pr = promos.filter(p => p.repeat_index != null && p.repeat_index < .8 && p.lift > .5).sort((a, b) => a.repeat_index - b.repeat_index)[0];
   if (pr) F.push({ key: "promo", tone: "bad", tag: "Promotion", route: "promotions",
@@ -172,11 +188,11 @@ GI.findings = () => once("findings", async () => {
       text: `In the year after launch, hub units rose ${fmt.pct(hub.hubU1 / hub.hubU0 - 1, 0)} but ${hub.flagship.product_name} revenue moved ${chg >= 0 ? "+" : "−"}${fmt.pct(Math.abs(chg), 0)} while the business grew ${fmt.pct(coChg, 0)}. Sensors per hub order fell from ${hub.attach.before.toFixed(1)} to ${hub.attach.after.toFixed(1)}.` });
   }
   const risk = accts.filter(a => a.status === "At risk" || a.status === "Lapsed").sort((a, b) => b.p12 + b.t12 - (a.p12 + a.t12))[0];
-  if (risk) F.push({ key: "acct", tone: "bad", tag: "Account health", route: "accounts",
+  if (risk) F.push({ key: "acct", tone: "bad", tag: "Account health", route: `account/${risk.customer_id}`,
     title: `${risk.name} has gone quiet`, big: `${fmt.int(risk.since)} days since last order`,
     text: `A ${risk.type.toLowerCase().replace(/s$/, "")} that used to reorder every ~${Math.round(risk.cadence)} days. Last order ${fmt.date(risk.last_order)}; trailing-12-month sales ${fmt.money(risk.t12)} vs ${fmt.money(risk.p12)} the year before.` });
   const o = oos[0];
-  if (o) F.push({ key: "oos", tone: "bad", tag: "Inventory", route: "inventory",
+  if (o) F.push({ key: "oos", tone: "bad", tag: "Inventory", route: `product/${o.sku}`,
     title: `${o.product_name} stock-out cost about ${fmt.money(o.lost_revenue)}`, big: `${Math.round(o.days / 7)} weeks out of stock`,
     text: `Nothing to sell from ${fmt.date(o.start_week)} to ${fmt.date(o.end_week)}. At the run-rate either side (${fmt.int(o.wk_units)} units a week) that's roughly ${fmt.int(o.lost_units)} units of missed sales.` });
   const s = shift[0];
@@ -190,6 +206,10 @@ GI.findings = () => once("findings", async () => {
     title: `${low.length === 1 ? low[0].product_name + " is" : low.length + " products are"} under 3 weeks of cover`,
     big: `${low[0].cover_weeks.toFixed(1)} weeks left`,
     text: `${low.map(i => `${i.product_name} (${fmt.int(i.on_hand_units)} on hand, selling ${fmt.int(i.weekly_units)}/week)`).join("; ")}. Lead time on new stock is about 8 weeks.` });
+  if (qual) F.push({ key: "quality", tone: "bad", tag: "Product quality", route: `product/${qual.sku}`,
+    title: `${qual.product_name} returns jumped to ${fmt.pct(qual.rr_recent, 0)}`, big: `${fmt.pct(qual.rr_before, 1)} → ${fmt.pct(qual.rr_recent, 1)}`,
+    text: `Units sold in the last six months came back ${(qual.rr_recent / qual.rr_before).toFixed(1)}× as often as the year before. Top reason: "${qual.reason}" (${fmt.pct(qual.reason_share, 0)} of returns)` +
+      (qual.drop_recent != null ? `, and ${fmt.pct(qual.drop_recent, 0)} of recent units registered in the app have already gone offline (vs ${fmt.pct(qual.drop_before, 0)}).` : ".") });
   const top = starter[0], rest = starter.find(x => x.starter_type === "Hub, fewer than 3 sensors");
   if (top && rest) F.push({ key: "starter", tone: "good", tag: "Opportunity", route: "customers",
     title: `Hub + 3 sensors starters are your best customers`, big: `${(top.value_12m / rest.value_12m).toFixed(1)}× first-year value`,
@@ -306,7 +326,7 @@ GI.views.products = {
         ${card("New launch ramp", "Weekly units of the newest product since launch", GI.chartBox("p-launch", "tall"))}
       </div>
       <div style="margin-top:16px">${card("SKU performance", `${p.label} ${priorNote(p)} · click a column to sort`, `<div class="scroll">${table([
-        { k: "name", l: "Product" }, { k: "category", l: "Category" }, { k: "units", l: "Units", r: 1, f: fmt.int },
+        { k: "name", l: "Product", f: (v, r) => GI.productLink(r.sku, v) }, { k: "category", l: "Category" }, { k: "units", l: "Units", r: 1, f: fmt.int },
         { k: "rev", l: "Revenue", r: 1, f: v => fmt.money(v), bar: 1 }, { k: "chg", l: "vs PY", r: 1, f: (v, r) => (r.prev ? fmt.delta(r.rev, r.prev) : r.rev ? '<span class="pill info">new</span>' : "–") },
         { k: "gm_pct", l: "GM %", r: 1, f: v => fmt.pct(v) }, { k: "ret_rate", l: "Return rate", r: 1, f: v => fmt.pct(v) }], skus, { sort: "rev" })}</div>`)}</div>
       ${hub ? `<p class="note">Launch comparison window: ${fmt.date(GI.addDays(hub.launch.launch, -365))} – ${fmt.date(hub.launch.launch)} vs the 52 weeks after.</p>` : ""}`;
@@ -352,6 +372,7 @@ GI.views.customers = {
         ${kpi("Ordered 2+ times", fmt.pct(r.repeaters / r.buyers), "of buyers, within the period")}
       </div>
       ${await callout("starter")}
+      <p class="note" style="margin:-6px 0 14px">See every customer by segment, with full profiles, on ${link("segments", "Segments")}. Search any customer ID (e.g. C001234) from the header.</p>
       ${card("What a great first order looks like", "DTC customers grouped by their first order · first-year value uses customers who started at least 12 months ago",
         table([{ k: "starter_type", l: "First order" }, { k: "customers", l: "Customers", r: 1, f: fmt.int }, { k: "first_order", l: "First order", r: 1, f: v => fmt.money(v) },
           { k: "value_12m", l: "First-year value", r: 1, f: v => fmt.money(v), bar: 1 }, { k: "repeat_12m", l: "Reordered in 12 mo", r: 1, f: v => fmt.pct(v, 0) },
@@ -411,7 +432,7 @@ GI.views.accounts = {
       <div class="grid g-12">
         ${card("Reorder cadence", "Days between orders for the account flagged above — the gap keeps widening", GI.chartBox("a-gap", "tall"))}
         ${card("Account health", "Status compares days since the last order with the account's own median reorder interval", `<div class="scroll">${table([
-          { k: "name", l: "Account" }, { k: "type", l: "Type" }, { k: "rep", l: "Rep" },
+          { k: "name", l: "Account", f: (v, r) => GI.accountLink(r.customer_id, v) }, { k: "type", l: "Type" }, { k: "rep", l: "Rep" },
           { k: "status", l: "Status", f: (v, r) => `<span class="pill ${r.status_cls}">${v}</span>` },
           { k: "since", l: "Days since", r: 1, f: fmt.int }, { k: "cadence", l: "Usual gap", r: 1, f: v => (v ? Math.round(v) + " d" : "–") },
           { k: "t12", l: "Last 12 mo", r: 1, f: v => fmt.money(v), bar: 1 }, { k: "change", l: "vs prior 12", r: 1, f: (v, r) => (r.p12 ? fmt.delta(r.t12, r.p12) : '<span class="pill info">new</span>') },
@@ -530,10 +551,10 @@ GI.views.inventory = {
       ${await callout("low")}
       <div class="grid g-21">
         ${card("Stock position", "On hand vs the last 8 weeks' sell-through · lead time ~8 weeks", `<div class="scroll">${table([
-          { k: "product_name", l: "Product" }, { k: "category", l: "Category" }, { k: "on_hand_units", l: "On hand", r: 1, f: fmt.int },
+          { k: "product_name", l: "Product", f: (v, r) => GI.productLink(r.sku, v) }, { k: "category", l: "Category" }, { k: "on_hand_units", l: "On hand", r: 1, f: fmt.int },
           { k: "weekly_units", l: "Sells / wk", r: 1, f: fmt.int }, { k: "cover_weeks", l: "Weeks of cover", r: 1, f: v => (v == null ? "–" : v.toFixed(1)), bar: 1 },
           { k: "inbound_units", l: "Inbound", r: 1, f: v => (v ? fmt.int(v) : "–") }, { k: "status", l: "Status", f: (v, r) => `<span class="pill ${r.cls}">${v}</span>` }], inv)}</div>`)}
-        ${card("Stock-outs", "Lost sales estimated from the run-rate 8 weeks either side", table([{ k: "product_name", l: "Product" }, { k: "days", l: "Days out", r: 1 }, { k: "lost_units", l: "Lost units", r: 1, f: fmt.int }, { k: "lost_revenue", l: "Lost revenue", r: 1, f: v => fmt.money(v) }], oos) + GI.chartBox("i-oos"))}
+        ${card("Stock-outs", "Lost sales estimated from the run-rate 8 weeks either side", table([{ k: "product_name", l: "Product", f: (v, r) => GI.productLink(r.sku, v) }, { k: "days", l: "Days out", r: 1 }, { k: "lost_units", l: "Lost units", r: 1, f: fmt.int }, { k: "lost_revenue", l: "Lost revenue", r: 1, f: v => fmt.money(v) }], oos) + GI.chartBox("i-oos"))}
       </div>`;
   },
   async after() {

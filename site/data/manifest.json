@@ -1,5 +1,5 @@
 {
- "version": "3f27e62bc748",
+ "version": "5ea10a57109f",
  "seed": 20261109,
  "through": "2026-11-08",
  "tables": {
@@ -12,6 +12,8 @@
   "subscriptions": 8353,
   "channel_costs": 398,
   "marketing_spend": 140,
-  "inventory_weekly": 4136
+  "inventory_weekly": 4136,
+  "devices": 227580,
+  "account_credits": 292
  }
 }

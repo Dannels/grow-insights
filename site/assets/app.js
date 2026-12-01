@@ -1,5 +1,7 @@
 /* Grow Insights — shell: in-browser database, filters, routing, theming and shared components. */
-import * as duckdb from "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.29.0/+esm";
+// DuckDB-WASM is served from this site (assets/vendor), not a CDN, and the service worker keeps a copy after the first
+// visit, so a demo doesn't depend on a third party or on venue Wi-Fi. "apache-arrow" resolves through the import map.
+import * as duckdb from "./vendor/duckdb/duckdb-browser.mjs";
 
 const GI = (window.GI = { views: {}, state: { period: "L52W", group: "All" } });
 const $ = (s, el = document) => el.querySelector(s);
@@ -7,7 +9,7 @@ GI.$ = $;
 
 // ── database ─────────────────────────────────────────────────────────────
 export const TABLES = ["orders", "order_lines", "customers", "products", "channels", "promotions", "subscriptions",
-  "channel_costs", "marketing_spend", "inventory_weekly"];
+  "channel_costs", "marketing_spend", "inventory_weekly", "devices", "account_credits"];
 
 // Semantic layer: the views every page reads. Revenue = net of discounts and refunds; COGS excludes returned
 // (restocked) units; contribution = gross margin less channel costs.
@@ -47,26 +49,72 @@ SELECT f.customer_id, f.first_date, f.first_promo, f.starter_type, f.first_reven
 FROM first_orders f JOIN order_summary o USING (customer_id) JOIN customers c USING (customer_id)
 LEFT JOIN (SELECT DISTINCT customer_id, true AS subscribed FROM subscriptions) s USING (customer_id)
 GROUP BY f.customer_id, f.first_date, f.first_promo, f.starter_type, f.first_revenue, c.acquisition_source, c.region;
+
+CREATE OR REPLACE TABLE customer_segments AS
+WITH x AS (SELECT customer_id, date_diff('day', MAX(order_date), (SELECT MAX(order_date) FROM orders)) AS recency_days,
+                  CAST(COUNT(*) AS INTEGER) AS frequency, SUM(revenue) AS monetary
+           FROM order_summary WHERE channel = 'Web Store' GROUP BY 1),
+     d AS (SELECT customer_id, CAST(COUNT(*) AS INTEGER) AS devices,
+                  CAST(COUNT(*) FILTER (WHERE last_seen_date >= (SELECT MAX(order_date) FROM orders) - 30) AS INTEGER) AS devices_online
+           FROM devices GROUP BY 1)
+SELECT x.*, COALESCE(d.devices, 0) AS devices, COALESCE(d.devices_online, 0) AS devices_online,
+       CASE WHEN frequency >= 4 AND recency_days <= 150 THEN 'Champions'
+            WHEN frequency >= 2 AND recency_days <= 180 THEN 'Loyal'
+            WHEN frequency = 1 AND recency_days <= 90 THEN 'New'
+            WHEN frequency = 1 AND recency_days <= 240 THEN 'Promising'
+            WHEN frequency >= 2 AND recency_days <= 400 THEN 'At risk'
+            WHEN frequency >= 2 THEN 'Lapsed'
+            ELSE 'One-and-done' END AS segment
+FROM x LEFT JOIN d USING (customer_id);
 `;
 
 let conn;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+// fetch with a timeout and retries: a stalled request on bad Wi-Fi is retried instead of hanging the page
+async function fetchRetry(url, { tries = 4, timeout = 30000, as = "arrayBuffer" } = {}) {
+  let last;
+  for (let i = 0; i < tries; i++) {
+    const ac = new AbortController(), timer = setTimeout(() => ac.abort(), timeout);
+    try {
+      const r = await fetch(url, { signal: ac.signal, cache: as === "json" ? "no-cache" : "default" });
+      if (!r.ok) throw new Error(`${r.status} ${r.statusText} for ${url}`);
+      return await r[as]();
+    } catch (e) { last = e; await sleep(600 * 2 ** i); }
+    finally { clearTimeout(timer); }
+  }
+  throw new Error(`Couldn't download ${url.split("/").pop().split("?")[0]} after ${tries} tries (${last?.message || last}).`);
+}
 async function boot() {
   const msg = t => { const el = $("#boot-msg"); if (el) el.textContent = t; };
-  const bundle = await duckdb.selectBundle(duckdb.getJsDelivrBundles());
-  const workerUrl = URL.createObjectURL(new Blob([`importScripts("${bundle.mainWorker}");`], { type: "text/javascript" }));
-  const db = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), new Worker(workerUrl));
-  await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
-  URL.revokeObjectURL(workerUrl);
+  const local = { mainModule: new URL("./vendor/duckdb/duckdb-eh.wasm", import.meta.url).href,
+                  mainWorker: new URL("./vendor/duckdb/duckdb-browser-eh.worker.js", import.meta.url).href, pthreadWorker: null };
+  let bundle = local, worker;
+  try { if (!(await duckdb.getPlatformFeatures()).wasmExceptions) bundle = await duckdb.selectBundle(duckdb.getJsDelivrBundles()); } catch (e) { /* keep local */ }
+  if (bundle === local) worker = new Worker(local.mainWorker);
+  else { const u = URL.createObjectURL(new Blob([`importScripts("${bundle.mainWorker}");`], { type: "text/javascript" })); worker = new Worker(u); }
+  const db = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), worker);
+  let ok = false;
+  for (let i = 0; i < 3 && !ok; i++) {
+    try { await db.instantiate(bundle.mainModule, bundle.pthreadWorker); ok = true; }
+    catch (e) { if (i === 2) throw e; msg("Retrying the database engine download…"); await sleep(1000 * (i + 1)); }
+  }
   await db.open({ query: { castBigIntToDouble: true, castDecimalToDouble: true } });
   conn = await db.connect();
-  msg("Loading ten tables of Grow Computer data…");
   const base = new URL("data/", location.href).href;
   // the manifest's version changes whenever the data is regenerated, so browsers and CDNs never serve stale files
-  const manifest = await (await fetch(base + "manifest.json", { cache: "no-store" })).json();
+  const manifest = await fetchRetry(base + "manifest.json", { as: "json", timeout: 15000 });
   GI.manifest = manifest;
-  await Promise.all(TABLES.map(t => db.registerFileURL(`${t}.parquet`, `${base}${t}.parquet?v=${manifest.version}`, duckdb.DuckDBDataProtocol.HTTP, false)));
-  // materialise into memory once: every query after this is local
-  for (const t of TABLES) await conn.query(`CREATE TABLE ${t} AS SELECT * FROM read_parquet('${t}.parquet')`);
+  let done = 0;
+  msg(`Loading ${TABLES.length} tables of Grow Computer data…`);
+  const bufs = await Promise.all(TABLES.map(async t => {
+    const b = await fetchRetry(`${base}${t}.parquet?v=${manifest.version}`);
+    msg(`Loaded ${++done} of ${TABLES.length} tables…`);
+    return [t, new Uint8Array(b)];
+  }));
+  for (const [t, b] of bufs) {
+    await db.registerFileBuffer(`${t}.parquet`, b);
+    await conn.query(`CREATE TABLE ${t} AS SELECT * FROM read_parquet('${t}.parquet')`);   // in memory: every query after this is local
+  }
   msg("Building the semantic layer…");
   for (const stmt of SEMANTIC.split(";").map(s => s.trim()).filter(Boolean)) await conn.query(stmt);
   GI.db = db;
@@ -241,15 +289,24 @@ function themePicker() {
 }
 
 // ── routing ──────────────────────────────────────────────────────────────
+// #/<view>[/<id>] — profile pages take an id: #/product/GC-HUB8, #/account/A0001, #/customer/C000123
 export const NAV = [["overview", "Overview"], ["sales", "Sales"], ["products", "Products"], ["customers", "Customers"],
-  ["accounts", "Accounts"], ["cloud", "Grow Cloud"], ["promotions", "Promotions"], ["inventory", "Inventory"],
+  ["segments", "Segments"], ["accounts", "Accounts"], ["cloud", "Grow Cloud"], ["promotions", "Promotions"], ["inventory", "Inventory"],
   ["margin", "Channel P&L"], ["lab", "SQL Lab"], ["about", "How it's built"]];
+const PARENT = { product: "products", account: "accounts", customer: "segments" };
 GI.NAV = NAV; GI.PERIODS = PERIODS;
-const route = () => (location.hash.replace(/^#\/?/, "").split("?")[0] || "overview");
+const parts = () => location.hash.replace(/^#\/?/, "").split("?")[0].split("/").map(decodeURIComponent);
+const route = () => parts()[0] || "overview";
+GI.param = () => parts()[1] || null;
+GI.href = (view, id) => `#/${view}/${encodeURIComponent(id)}`;
+GI.productLink = (sku, name) => `<a class="plink" href="${GI.href("product", sku)}">${esc(name || sku)}</a>`;
+GI.accountLink = (id, name) => `<a class="plink" href="${GI.href("account", id)}">${esc(name || id)}</a>`;
+GI.customerLink = id => `<a class="plink" href="${GI.href("customer", id)}">${esc(id)}</a>`;
 
 function filterBar(v) {
   const f = v.filters || [];
-  const parts = [`<h1>${esc(v.title)}<small>${v.intro || ""}</small></h1>`];
+  const title = typeof v.title === "function" ? v.title() : v.title;
+  const parts = [`<h1>${title}<small>${v.intro || ""}</small></h1>`];
   if (f.includes("period")) parts.push(`<span class="fl">Period</span>${GI.seg("f-period", Object.values(PERIODS), PERIODS[GI.state.period])}`);
   if (f.includes("group")) parts.push(`<span class="fl">Channel</span>${GI.seg("f-group", ["All", "DTC", "Marketplace", "B2B"], GI.state.group)}`);
   $("#filters").innerHTML = parts.join("");
@@ -263,10 +320,12 @@ export async function render() {
   charts.forEach(c => c.destroy()); charts.clear();
   const r = route();
   const v = GI.views[r] || GI.views.overview;
-  $("#tabs").innerHTML = NAV.map(([k, l]) => `<a href="#/${k}" ${k === r ? 'aria-current="page"' : ""} class="${k === "lab" ? "lab" : ""}">${l}</a>`).join("");
-  filterBar(v);
+  const active = PARENT[r] || r;
+  $("#tabs").innerHTML = NAV.map(([k, l]) => `<a href="#/${k}" ${k === active ? 'aria-current="page"' : ""} class="${k === "lab" ? "lab" : ""}">${l}</a>`).join("");
   const el = $("#view");
   el.innerHTML = `<div class="grid g3">${'<div class="card"><div class="skel"></div></div>'.repeat(3)}</div>`;
+  if (v.load) { try { await v.load(GI.param()); } catch (e) { console.error(e); } if (seq !== renderSeq) return; }
+  filterBar(v);
   try {
     const html = await v.html();
     if (seq !== renderSeq) return;
@@ -276,23 +335,71 @@ export async function render() {
     console.error(e);
     if (seq === renderSeq) el.innerHTML = card("Something went wrong", "", `<div class="err">${esc(e.message || e)}</div>`);
   }
+  if (parts().length > 1 || !GI.keepScroll) window.scrollTo({ top: 0 });
+  GI.keepScroll = false;
 }
 GI.render = render;
+
+// ── global search: products, accounts and customers ─────────────────────
+async function searchIndex() {
+  if (GI._idx) return GI._idx;
+  const p = await sql(`SELECT sku AS id, product_name AS name, category AS sub FROM products`);
+  const a = await sql(`SELECT customer_id AS id, customer_name AS name, customer_type AS sub FROM customers WHERE customer_type <> 'Consumer'`);
+  GI._idx = [...p.map(x => ({ ...x, kind: "product", label: "Product" })), ...a.map(x => ({ ...x, kind: "account", label: x.sub.replace(/s$/, "") }))];
+  return GI._idx;
+}
+function initSearch() {
+  const input = $("#q"), box = $("#qr");
+  const close = () => { box.hidden = true; };
+  const go = href => { close(); input.value = ""; input.blur(); location.hash = href; };
+  input.addEventListener("input", async () => {
+    const q = input.value.trim().toLowerCase();
+    if (!q || !GI.asOf) return close();
+    let hits = (await searchIndex()).filter(x => x.name.toLowerCase().includes(q) || x.id.toLowerCase().includes(q)).slice(0, 8);
+    if (/^c\d{1,6}$/i.test(q)) {
+      const id = "C" + q.slice(1).padStart(6, "0");
+      const [c] = await sql(`SELECT customer_id FROM customers WHERE customer_id = '${id}'`);
+      if (c) hits = [{ kind: "customer", id, name: `Customer ${id}`, label: "DTC customer" }, ...hits];
+    }
+    box.innerHTML = hits.length ? hits.map((h, i) => `<a href="${GI.href(h.kind, h.id)}" data-i="${i}"><span>${esc(h.name)}</span><small>${esc(h.label)}</small></a>`).join("")
+      : `<div class="qr-empty">No matches. Try a product, an account, or a customer ID like C001234.</div>`;
+    box.hidden = false;
+  });
+  input.addEventListener("keydown", e => {
+    if (e.key === "Escape") { close(); input.blur(); }
+    if (e.key === "Enter") { const a = box.querySelector("a"); if (a) { e.preventDefault(); go(a.getAttribute("href")); } }
+  });
+  box.addEventListener("click", e => { const a = e.target.closest("a"); if (a) { e.preventDefault(); go(a.getAttribute("href")); } });
+  document.addEventListener("click", e => { if (!e.target.closest(".search")) close(); });
+  document.addEventListener("keydown", e => { if (e.key === "/" && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") { e.preventDefault(); input.focus(); } });
+}
 
 // ── start ────────────────────────────────────────────────────────────────
 let saved = "grow";
 try { saved = localStorage.getItem("gi-theme") || "grow"; } catch (e) { /* storage unavailable */ }
-themePicker(); applyTheme(saved);
+themePicker(); applyTheme(saved); initSearch();
 await import("./views.js");
+await import("./profiles.js");
 await import("./lab.js");
+// watchdog: if start-up is slow, say so and offer a reload instead of an endless spinner
+const slow = setTimeout(() => {
+  const el = $("#boot-msg");
+  if (el) el.insertAdjacentHTML("afterend", `<p class="note" style="text-align:center;max-width:46ch">Still loading — the connection looks slow. It's downloading a database engine (~35 MB) the first time; after that it's cached on this device.<br><button class="btn" type="button" onclick="location.reload()" style="margin-top:10px">Reload</button></p>`);
+}, 25000);
 try {
   await boot();
+  clearTimeout(slow);
   const [m] = await sql(`SELECT CAST(MAX(order_date) AS VARCHAR) AS d, COUNT(*) AS n FROM orders`);
   GI.asOf = m.d;
   $("#asof").innerHTML = `<i></i>Data through ${fmt.date(m.d)} · ${fmt.int(m.n)} orders`;
   window.addEventListener("hashchange", render);
   render();
 } catch (e) {
+  clearTimeout(slow);
   console.error(e);
-  $("#view").innerHTML = card("Couldn't start the in-browser database", "This demo runs DuckDB-WASM in your browser; it needs a recent Chrome, Edge, Firefox or Safari.", `<div class="err">${esc(e.message || e)}</div>`);
+  $("#view").innerHTML = card("Couldn't start the in-browser database", "This demo runs a database inside your browser. It needs a recent Chrome, Edge, Firefox or Safari, and a connection the first time it loads.",
+    `<div class="err">${esc(e.message || e)}</div><p><button class="btn primary" type="button" onclick="location.reload()">Try again</button></p>`);
 }
+
+// offline cache (see sw.js): after one visit the whole demo, engine and data included, works without a connection
+if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("./sw.js").catch(() => {});
